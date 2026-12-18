@@ -10,8 +10,6 @@ import struct
 import sys
 import threading
 import time
-import uuid
-import winreg
 import winsound
 
 from PIL import Image, ImageDraw
@@ -20,8 +18,12 @@ import pystray
 # =============================================================================
 # INBYGGDA CAD-PROFILER & STANDARDKONFIGURATION (skrivs till config.json)
 # =============================================================================
+VK_TAB = 0x09
 VK_SHIFT = 0x10
 VK_CONTROL = 0x11
+VK_MENU = 0x12     # Alt
+VK_D = 0x44
+VK_LWIN = 0x5B
 
 PROFILES = {
     "inventor":   {"orbit_mod": VK_SHIFT,   "pan_mod": None},
@@ -38,6 +40,7 @@ DEFAULT_CONFIG = {
     "auto_gestures": True,
     "auto_focus": True,
     "restore_cursor_on_orbit": True,
+    "emulate_windows_3f_gestures": True,
     "sensitivity": {
         "orbit": 1800.0,
         "pan": 1400.0,
@@ -48,6 +51,8 @@ DEFAULT_CONFIG = {
         "pinch": 0.020,
         "orbit": 0.012,
         "motion": 0.0008,
+        "win_3f_swipe": 0.045,
+        "win_3f_alttab_step": 0.060,
     },
     "timing": {
         "finger_settle_sec": 0.045,
@@ -56,7 +61,7 @@ DEFAULT_CONFIG = {
     "invert": {
         "x": False,
         "y": False,
-        "zoom": True,
+        "zoom": False,
     },
     "cad_processes": {
         "inventor.exe": "inventor",
@@ -74,7 +79,6 @@ DEFAULT_CONFIG = {
 user32 = ctypes.WinDLL("user32", use_last_error=True)
 kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
 hid = ctypes.WinDLL("hid", use_last_error=True)
-ole32 = ctypes.WinDLL("ole32", use_last_error=True)
 
 LRESULT = ctypes.c_ssize_t
 ULONG_PTR = ctypes.c_size_t
@@ -123,11 +127,6 @@ TOUCHPAD_PARAMETERS_VERSION_1 = 1
 FLAG2_PAN_ENABLED = 1 << 7
 FLAG2_ZOOM_ENABLED = 1 << 8
 
-PTP_REG_PATH = r"Software\Microsoft\Windows\CurrentVersion\PrecisionTouchPad"
-COINIT_APARTMENTTHREADED = 0x2
-CLSCTX_LOCAL_SERVER = 0x4
-RPC_E_CHANGED_MODE = -2147417850
-
 RID_INPUT = 0x10000003
 RIM_TYPEHID = 2
 RIDI_PREPARSEDDATA = 0x20000005
@@ -153,30 +152,12 @@ MOUSEEVENTF_MIDDLEDOWN = 0x0020
 MOUSEEVENTF_MIDDLEUP = 0x0040
 MOUSEEVENTF_WHEEL = 0x0800
 WHEEL_DELTA = 120
+KEYEVENTF_EXTENDEDKEY = 0x0001
 KEYEVENTF_KEYUP = 0x0002
 
 
 class POINT(ctypes.Structure):
     _fields_ = [("x", wintypes.LONG), ("y", wintypes.LONG)]
-
-
-class GUID(ctypes.Structure):
-    _fields_ = [
-        ("Data1", wintypes.DWORD),
-        ("Data2", wintypes.WORD),
-        ("Data3", wintypes.WORD),
-        ("Data4", ctypes.c_ubyte * 8),
-    ]
-
-    @classmethod
-    def from_str(cls, text: str) -> "GUID":
-        return cls.from_buffer_copy(uuid.UUID(text).bytes_le)
-
-
-CLSID_IMMERSIVE_SHELL = GUID.from_str("c2f03a33-21f5-47fa-b4bb-156362a2f239")
-IID_ISERVICE_PROVIDER = GUID.from_str("6d5140c1-7436-11ce-8034-00aa006009fa")
-SID_IMMERSIVE_SETTINGS_CACHE = GUID.from_str("a919ea73-490e-4d5c-9ba7-97cbc73119fe")
-IID_IMMERSIVE_SETTINGS_CACHE = GUID.from_str("4214f6fa-eb36-4e2f-9ca2-23fdc1832df7")
 
 
 class TOUCHPAD_PARAMETERS_V1(ctypes.Structure):
@@ -504,21 +485,6 @@ hid.HidP_GetUsages.argtypes = [
 ]
 hid.HidP_GetUsages.restype = ctypes.c_long
 
-ole32.CoInitializeEx.argtypes = [ctypes.c_void_p, wintypes.DWORD]
-ole32.CoInitializeEx.restype = ctypes.c_long
-
-ole32.CoUninitialize.argtypes = []
-ole32.CoUninitialize.restype = None
-
-ole32.CoCreateInstance.argtypes = [
-    ctypes.POINTER(GUID),
-    ctypes.c_void_p,
-    wintypes.DWORD,
-    ctypes.POINTER(GUID),
-    ctypes.POINTER(ctypes.c_void_p),
-]
-ole32.CoCreateInstance.restype = ctypes.c_long
-
 
 # =============================================================================
 # Sökvägar, config.json-hantering & debug-loggning
@@ -544,14 +510,14 @@ def _show_warning(title: str, message: str):
 
 
 def _merge_config(raw: dict) -> dict:
-    """Slår ihop användarens config med standardvärden utan att tappa borttagna CAD-processer."""
     merged = copy.deepcopy(DEFAULT_CONFIG)
     if not isinstance(raw, dict):
         return merged
 
     for key in (
         "default_profile", "hotkey", "beep",
-        "auto_gestures", "auto_focus", "restore_cursor_on_orbit",
+        "auto_gestures", "auto_focus",
+        "restore_cursor_on_orbit", "emulate_windows_3f_gestures",
     ):
         if key in raw:
             merged[key] = raw[key]
@@ -573,7 +539,6 @@ def _merge_config(raw: dict) -> dict:
 
 
 def load_or_create_config(config_path: str) -> tuple[dict, bool, str | None]:
-    """Returnerar (config_dict, created_new, error_message)."""
     if not os.path.exists(config_path):
         cfg = copy.deepcopy(DEFAULT_CONFIG)
         try:
@@ -621,7 +586,7 @@ class DebugLogger:
 
 
 # =============================================================================
-# Automatisk växling av Windows 11 systemgester
+# Automatisk växling av Windows 11 2-fingersgester (officiella SPI-API:et)
 # =============================================================================
 class WindowsGestureManager:
     def __init__(self, enabled: bool, logger: DebugLogger):
@@ -630,7 +595,6 @@ class WindowsGestureManager:
         self.cad_mode_active = False
         self.saved_pan = True
         self.saved_zoom = True
-        self.saved_three_finger = 1
         self.captured = False
 
         if self.enabled:
@@ -680,117 +644,24 @@ class WindowsGestureManager:
                 SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
             )
         )
-        self.logger.log(f"Windows-gester: 2-finger pan={pan}, zoom={zoom} (ok={ok})")
+        self.logger.log(f"Windows-gester: 2-finger pan={pan}, zoom={zoom} (spi_ok={ok})")
         return ok
-
-    def _read_three_finger_reg(self) -> int:
-        try:
-            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, PTP_REG_PATH) as key:
-                val, _ = winreg.QueryValueEx(key, "ThreeFingerSlideEnabled")
-                return int(val)
-        except OSError:
-            return 1
-
-    def _write_three_finger_reg(self, value: int):
-        try:
-            with winreg.CreateKey(winreg.HKEY_CURRENT_USER, PTP_REG_PATH) as key:
-                winreg.SetValueEx(
-                    key, "ThreeFingerSlideEnabled", 0, winreg.REG_DWORD, int(value)
-                )
-        except OSError as exc:
-            self.logger.log(f"Windows-gester: kunde inte skriva register ({exc})")
-            return
-        notified = self._notify_explorer_three_finger()
-        self.logger.log(f"Windows-gester: ThreeFingerSlideEnabled={value} (explorer_ok={notified})")
-
-    def _notify_explorer_three_finger(self) -> bool:
-        hr_init = ole32.CoInitializeEx(None, COINIT_APARTMENTTHREADED)
-        did_init = hr_init >= 0
-        if not did_init and hr_init != RPC_E_CHANGED_MODE:
-            return False
-
-        sp_ptr = ctypes.c_void_p()
-        cache_ptr = ctypes.c_void_p()
-        try:
-            hr = ole32.CoCreateInstance(
-                ctypes.byref(CLSID_IMMERSIVE_SHELL),
-                None,
-                CLSCTX_LOCAL_SERVER,
-                ctypes.byref(IID_ISERVICE_PROVIDER),
-                ctypes.byref(sp_ptr),
-            )
-            if hr < 0 or not sp_ptr.value:
-                return False
-
-            sp_vtbl = ctypes.cast(
-                sp_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
-            )[0]
-            if not sp_vtbl or not sp_vtbl[3]:
-                return False
-
-            query_service = ctypes.WINFUNCTYPE(
-                ctypes.c_long,
-                ctypes.c_void_p,
-                ctypes.POINTER(GUID),
-                ctypes.POINTER(GUID),
-                ctypes.POINTER(ctypes.c_void_p),
-            )(sp_vtbl[3])
-
-            hr = query_service(
-                sp_ptr,
-                ctypes.byref(SID_IMMERSIVE_SETTINGS_CACHE),
-                ctypes.byref(IID_IMMERSIVE_SETTINGS_CACHE),
-                ctypes.byref(cache_ptr),
-            )
-            if hr < 0 or not cache_ptr.value:
-                return False
-
-            cache_vtbl = ctypes.cast(
-                cache_ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
-            )[0]
-            if not cache_vtbl or not cache_vtbl[3]:
-                return False
-
-            on_setting_changed = ctypes.WINFUNCTYPE(
-                ctypes.c_long, ctypes.c_void_p, wintypes.UINT
-            )(cache_vtbl[3])
-
-            for setting_id in (0x11, 0x10):
-                on_setting_changed(cache_ptr, setting_id)
-            return True
-        except Exception:
-            return False
-        finally:
-            release_proto = ctypes.WINFUNCTYPE(wintypes.ULONG, ctypes.c_void_p)
-            for ptr in (cache_ptr, sp_ptr):
-                if ptr.value:
-                    vtbl = ctypes.cast(
-                        ptr, ctypes.POINTER(ctypes.POINTER(ctypes.c_void_p))
-                    )[0]
-                    if vtbl and vtbl[2]:
-                        release_proto(vtbl[2])(ptr)
-            if did_init:
-                ole32.CoUninitialize()
 
     def _capture_initial_state(self):
         params = self._get_touchpad_params()
         pan = bool(params.flags2 & FLAG2_PAN_ENABLED) if params else True
         zoom = bool(params.flags2 & FLAG2_ZOOM_ENABLED) if params else True
-        three = self._read_three_finger_reg()
 
-        if not pan and not zoom and three == 0:
+        if not pan and not zoom:
             self.saved_pan = True
             self.saved_zoom = True
-            self.saved_three_finger = 1
         else:
             self.saved_pan = pan
             self.saved_zoom = zoom
-            self.saved_three_finger = three
 
         self.captured = True
         self.logger.log(
-            f"Sparade Windows-gester: pan={self.saved_pan}, "
-            f"zoom={self.saved_zoom}, 3-finger={self.saved_three_finger}"
+            f"Sparade Windows 2-fingersgester: pan={self.saved_pan}, zoom={self.saved_zoom}"
         )
 
     def set_cad_mode(self, active: bool, force: bool = False):
@@ -798,11 +669,9 @@ class WindowsGestureManager:
             return
         if active:
             self._set_two_finger_gestures(pan=False, zoom=False)
-            self._write_three_finger_reg(0)
             self.cad_mode_active = True
         else:
             self._set_two_finger_gestures(pan=self.saved_pan, zoom=self.saved_zoom)
-            self._write_three_finger_reg(self.saved_three_finger)
             self.cad_mode_active = False
 
     def restore(self):
@@ -822,7 +691,15 @@ def _send_inputs(items: list[INPUT]):
 def _key_event(vk: int, key_up: bool = False) -> INPUT:
     scan = user32.MapVirtualKeyW(vk, 0)
     flags = KEYEVENTF_KEYUP if key_up else 0
+    if vk == VK_LWIN:
+        flags |= KEYEVENTF_EXTENDEDKEY
     return INPUT(type=INPUT_KEYBOARD, u=_INPUT_UNION(ki=KEYBDINPUT(vk, scan, flags, 0, 0)))
+
+
+def _send_key_combo(*vks: int):
+    events = [_key_event(vk, key_up=False) for vk in vks]
+    events.extend(_key_event(vk, key_up=True) for vk in reversed(vks))
+    _send_inputs(events)
 
 
 def _mouse_event(dx: int = 0, dy: int = 0, data: int = 0, flags: int = 0) -> INPUT:
@@ -1026,7 +903,7 @@ class TouchpadDevice:
 
 
 # =============================================================================
-# Geststyrning med config.json, fokusdetektering, pivot-återställning & systemfält
+# Geststyrning: CAD-läge + emulerade Windows 3-fingerssvep i vänteläge
 # =============================================================================
 class TouchpadCADController:
     def __init__(self, config_path: str, cli_args: argparse.Namespace):
@@ -1049,10 +926,16 @@ class TouchpadCADController:
         self.devices: dict[int, TouchpadDevice] = {}
         self.prev_contacts: dict[int, tuple[float, float]] = {}
 
+        # CAD-gesttillstånd
         self.active_mode: str | None = None
         self.locked_2f_mode: str | None = None
         self.held_mod: int | None = None
         self.orbit_anchor_pos: tuple[int, int] | None = None
+
+        # Windows 3-fingers-emulering i vänteläge
+        self.win_3f_mode: str | None = None
+        self.win_alt_held = False
+        self.win_3f_step_accum = 0.0
 
         self.stable_count = 0
         self.count_changed_at = 0.0
@@ -1065,7 +948,7 @@ class TouchpadCADController:
         self.rem_y = 0.0
         self.rem_z = 0.0
 
-        # Standardtillstånd innan config.json läses in
+        # Standardvärden före config.json
         self.profile_name = "inventor"
         self.profile = PROFILES["inventor"]
         self.hotkey_spec = "ctrl+alt+t"
@@ -1073,6 +956,7 @@ class TouchpadCADController:
         self.beep = True
         self.auto_focus = True
         self.restore_cursor_on_orbit = True
+        self.emulate_windows_3f = True
         self.orbit_sensitivity = 1800.0
         self.pan_sensitivity = 1400.0
         self.pinch_zoom_sensitivity = 16.0
@@ -1080,6 +964,8 @@ class TouchpadCADController:
         self.pinch_deadzone = 0.020
         self.orbit_deadzone = 0.012
         self.motion_deadzone = 0.0008
+        self.win_3f_swipe_deadzone = 0.045
+        self.win_3f_alttab_step = 0.060
         self.finger_settle_sec = 0.045
         self.release_timeout_sec = 0.15
         self.invert_x = False
@@ -1104,7 +990,6 @@ class TouchpadCADController:
             if is_reload:
                 return
 
-        # Låt explicita CLI-flaggor styra vid första starten
         if not is_reload:
             if self.cli_args.profile is not None:
                 cfg["default_profile"] = self.cli_args.profile
@@ -1117,13 +1002,10 @@ class TouchpadCADController:
             if self.cli_args.no_auto_focus:
                 cfg["auto_focus"] = False
 
-        # Validera profil
         default_prof = str(cfg.get("default_profile", "inventor")).strip().lower()
         if default_prof not in PROFILES:
-            self.logger.log(f"Okänd profil '{default_prof}' i config.json, använder 'inventor'.")
             default_prof = "inventor"
 
-        # Validera och uppdatera snabbknapp
         new_hotkey_spec = str(cfg.get("hotkey", "ctrl+alt+t")).strip()
         try:
             new_mods, new_vk = parse_hotkey(new_hotkey_spec)
@@ -1143,17 +1025,14 @@ class TouchpadCADController:
                 self.logger.log(f"Snabbknapp uppdaterad till: {self.hotkey_spec.upper()}")
             else:
                 user32.RegisterHotKey(self.hwnd, HOTKEY_ID, self.hotkey_mods, self.hotkey_vk)
-                msg = (
-                    f"Kunde inte registrera snabbknappen '{new_hotkey_spec}' "
-                    f"(behåller '{self.hotkey_spec}')."
+                _show_warning(
+                    "TouchpadCAD – config.json",
+                    f"Kunde inte registrera '{new_hotkey_spec}' (behåller '{self.hotkey_spec}').",
                 )
-                self.logger.log(msg)
-                _show_warning("TouchpadCAD – config.json", msg)
         elif not is_reload:
             self.hotkey_spec = new_hotkey_spec
             self.hotkey_mods, self.hotkey_vk = new_mods, new_vk
 
-        # Tillämpa känslighet, dödzoner, timing och riktning
         sens = cfg["sensitivity"]
         dead = cfg["deadzones"]
         timing = cfg["timing"]
@@ -1167,6 +1046,8 @@ class TouchpadCADController:
         self.pinch_deadzone = max(0.0005, float(dead["pinch"]))
         self.orbit_deadzone = max(0.0005, float(dead["orbit"]))
         self.motion_deadzone = max(0.0, float(dead["motion"]))
+        self.win_3f_swipe_deadzone = max(0.01, float(dead["win_3f_swipe"]))
+        self.win_3f_alttab_step = max(0.015, float(dead["win_3f_alttab_step"]))
 
         self.finger_settle_sec = max(0.0, float(timing["finger_settle_sec"]))
         self.release_timeout_sec = max(0.03, float(timing["release_timeout_sec"]))
@@ -1178,18 +1059,11 @@ class TouchpadCADController:
         self.beep = bool(cfg["beep"])
         self.auto_focus = bool(cfg["auto_focus"])
         self.restore_cursor_on_orbit = bool(cfg["restore_cursor_on_orbit"])
+        self.emulate_windows_3f = bool(cfg["emulate_windows_3f_gestures"])
 
-        # Bygg processkarta (validera att varje profil finns)
         proc_map: dict[str, str] = {}
         for exe, prof in cfg["cad_processes"].items():
-            if prof in PROFILES:
-                proc_map[exe] = prof
-            else:
-                self.logger.log(
-                    f"Okänd profil '{prof}' för '{exe}' i config.json – använder '{default_prof}'."
-                )
-                proc_map[exe] = default_prof
-
+            proc_map[exe] = prof if prof in PROFILES else default_prof
         for extra_exe in self.cli_args.cad_exe:
             clean = extra_exe.strip().lower()
             if clean:
@@ -1202,7 +1076,7 @@ class TouchpadCADController:
 
         self.logger.log(
             f"Konfiguration inläst (orbit={self.orbit_sensitivity}, pan={self.pan_sensitivity}, "
-            f"zoom={self.pinch_zoom_sensitivity}, CAD-processer={len(self.cad_process_map)})"
+            f"zoom={self.pinch_zoom_sensitivity}, win_3f={self.emulate_windows_3f})"
         )
 
         if is_reload:
@@ -1314,7 +1188,7 @@ class TouchpadCADController:
         changed = now_active != self.effectively_active
         self.effectively_active = now_active
 
-        if changed and not now_active:
+        if changed:
             self._reset_gesture(0)
             self.prev_contacts = {}
             for dev in self.devices.values():
@@ -1382,7 +1256,7 @@ class TouchpadCADController:
         if self.beep:
             _play_beep(440 if self.manual_paused else 880, 70)
 
-    # --- Mus- och geststyrning ---
+    # --- Mus- och tangentstyrning ---
     def _begin_drag(self, mode: str):
         if self.active_mode == mode:
             return
@@ -1408,6 +1282,11 @@ class TouchpadCADController:
             self.logger.log(f"Läge: {mode.upper()}")
 
     def _release_all(self):
+        if self.win_alt_held:
+            _send_inputs([_key_event(VK_MENU, key_up=True)])
+            self.win_alt_held = False
+            self.logger.log("Windows 3-finger: Alt+Tab släppt")
+
         if self.active_mode is None:
             return
         was_orbit = self.active_mode == "orbit"
@@ -1432,6 +1311,8 @@ class TouchpadCADController:
         if was_zoom:
             self.logger.log("Släppt")
         self.locked_2f_mode = None
+        self.win_3f_mode = None
+        self.win_3f_step_accum = 0.0
         self.anchor_mid = None
         self.anchor_dist = None
         self.rem_z = 0.0
@@ -1452,7 +1333,98 @@ class TouchpadCADController:
         if ix != 0 or iy != 0:
             _send_inputs([_mouse_event(dx=ix, dy=iy, flags=MOUSEEVENTF_MOVE)])
 
-    def _process_contacts(self, contacts: dict[int, tuple[float, float]]):
+    # --- Emulering av Windows 3-fingerssvep utanför CAD ---
+    def _process_standby_3f(self, contacts: dict[int, tuple[float, float]]):
+        n = len(contacts)
+        now = time.perf_counter()
+
+        if n != 3:
+            if self.stable_count != n or self.win_3f_mode or self.win_alt_held:
+                self._reset_gesture(n)
+            self.prev_contacts = dict(contacts)
+            return
+
+        self.last_active_time = now
+
+        if n != self.stable_count:
+            self._reset_gesture(n)
+            self.count_changed_at = now
+            self.prev_contacts = dict(contacts)
+            return
+
+        # Vänta ut stabiliseringstid så 4-fingerssvep inte hinner trigga 3-finger
+        if (now - self.count_changed_at) < self.finger_settle_sec:
+            self.prev_contacts = dict(contacts)
+            return
+
+        common = sorted(set(contacts) & set(self.prev_contacts))
+        if len(common) != 3:
+            self.anchor_mid = None
+            self.prev_contacts = dict(contacts)
+            return
+
+        mid_x = sum(contacts[i][0] for i in common) / 3.0
+        mid_y = sum(contacts[i][1] for i in common) / 3.0
+
+        if self.anchor_mid is None:
+            self.anchor_mid = (mid_x, mid_y)
+            self.prev_contacts = dict(contacts)
+            return
+
+        if self.win_3f_mode is None:
+            dx_tot = mid_x - self.anchor_mid[0]
+            dy_tot = mid_y - self.anchor_mid[1]
+            if math.hypot(dx_tot, dy_tot) < self.win_3f_swipe_deadzone:
+                self.prev_contacts = dict(contacts)
+                return
+
+            if abs(dy_tot) >= abs(dx_tot):
+                self.win_3f_mode = "done"
+                if dy_tot < 0:
+                    _send_key_combo(VK_LWIN, VK_TAB)
+                    self.logger.log("Windows 3-finger: Upp -> Win+Tab (Aktivitetsvy)")
+                else:
+                    _send_key_combo(VK_LWIN, VK_D)
+                    self.logger.log("Windows 3-finger: Ned -> Win+D (Skrivbord)")
+            else:
+                self.win_3f_mode = "alt_tab"
+                self.win_3f_step_accum = 0.0
+                self.win_alt_held = True
+                if dx_tot > 0:
+                    _send_inputs([
+                        _key_event(VK_MENU, key_up=False),
+                        _key_event(VK_TAB, key_up=False),
+                        _key_event(VK_TAB, key_up=True),
+                    ])
+                    self.logger.log("Windows 3-finger: Höger -> Alt+Tab")
+                else:
+                    _send_inputs([
+                        _key_event(VK_MENU, key_up=False),
+                        _key_event(VK_SHIFT, key_up=False),
+                        _key_event(VK_TAB, key_up=False),
+                        _key_event(VK_TAB, key_up=True),
+                        _key_event(VK_SHIFT, key_up=True),
+                    ])
+                    self.logger.log("Windows 3-finger: Vänster -> Alt+Shift+Tab")
+
+            self.prev_contacts = dict(contacts)
+            return
+
+        if self.win_3f_mode == "alt_tab":
+            dx = sum(contacts[i][0] - self.prev_contacts[i][0] for i in common) / 3.0
+            self.win_3f_step_accum += dx
+
+            while self.win_3f_step_accum >= self.win_3f_alttab_step:
+                _send_key_combo(VK_TAB)
+                self.win_3f_step_accum -= self.win_3f_alttab_step
+            while self.win_3f_step_accum <= -self.win_3f_alttab_step:
+                _send_key_combo(VK_SHIFT, VK_TAB)
+                self.win_3f_step_accum += self.win_3f_alttab_step
+
+        self.prev_contacts = dict(contacts)
+
+    # --- CAD-gesttolkning ---
+    def _process_cad_contacts(self, contacts: dict[int, tuple[float, float]]):
         n = len(contacts)
         now = time.perf_counter()
 
@@ -1562,7 +1534,7 @@ class TouchpadCADController:
                 _send_inputs([_mouse_event(data=steps * WHEEL_DELTA, flags=MOUSEEVENTF_WHEEL)])
 
     def _handle_raw_input(self, lparam: int):
-        if not self.effectively_active:
+        if not self.effectively_active and not self.emulate_windows_3f:
             return
 
         size = wintypes.UINT(0)
@@ -1600,7 +1572,10 @@ class TouchpadCADController:
         for i in range(dw_count):
             contacts = dev.parse_report(base_addr + i * dw_size_hid, dw_size_hid)
             if contacts is not None:
-                self._process_contacts(contacts)
+                if self.effectively_active:
+                    self._process_cad_contacts(contacts)
+                elif self.emulate_windows_3f:
+                    self._process_standby_3f(contacts)
 
     def _handle_msg(self, hwnd, msg, wparam, lparam):
         if msg == WM_INPUT:
@@ -1633,7 +1608,10 @@ class TouchpadCADController:
         if msg == WM_TIMER:
             if self.auto_focus:
                 self._check_foreground_window()
-            if self.effectively_active and (self.active_mode or self.locked_2f_mode) and (
+            has_active_gesture = bool(
+                self.active_mode or self.locked_2f_mode or self.win_3f_mode or self.win_alt_held
+            )
+            if has_active_gesture and (
                 time.perf_counter() - self.last_active_time
             ) > self.release_timeout_sec:
                 self._reset_gesture(0)
@@ -1726,7 +1704,7 @@ def main():
     )
     parser.add_argument(
         "--no-auto-gestures", action="store_true",
-        help="Ändra inte Windows styrplattegester automatiskt (åsidosätter config.json)",
+        help="Ändra inte Windows 2-fingersgester automatiskt (åsidosätter config.json)",
     )
     parser.add_argument(
         "--no-auto-focus", action="store_true",
